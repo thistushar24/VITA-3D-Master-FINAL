@@ -1,5 +1,47 @@
-.badge { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; border:1px solid var(--line) }
-.badge.warn { border-color:var(--warn); color:var(--warn) }
-.stage canvas { touch-action:none }
-table.rank td:first-child { font-family:ui-monospace,monospace }
-.zoomwrap { overflow:auto; max-height:70vh; border:1px solid var(--line) }
+/* v1 specific extensions */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border-radius: 9999px;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.10em;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: var(--ui-overlay);
+  color: #FAF9F6;
+}
+
+.badge.warn {
+  border-color: rgba(166, 110, 30, 0.35);
+  color: #8A5A14;
+  background: rgba(166, 110, 30, 0.10);
+}
+
+.badge.success {
+  border-color: rgba(63, 98, 81, 0.35);
+  color: var(--accent-primary);
+  background: rgba(63, 98, 81, 0.10);
+}
+
+.stage canvas {
+  touch-action: none;
+}
+
+table.rank td:first-child {
+  font-family: var(--font-mono);
+}
+
+.zoomwrap {
+  overflow: auto;
+  max-height: 72vh;
+  border: 1px solid var(--border-main);
+  border-radius: var(--radius-md);
+  background: #1C211E;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}

@@ -2,7 +2,7 @@
 //   VITE_API_BASE  base URL of the backend ('' = same origin; set to the backend's URL when hosted separately, e.g. Vercel)
 //   VITE_API_MODE  'stateful' (default: server keeps sessions - local/Docker/Render) or 'stateless' (serverless: the browser
 //                  keeps the session; the server only computes - no durable storage needed)
-const BASE = import.meta.env.VITE_API_BASE || 'https://vita-3d-master-shade-system-for-den.vercel.app'
+const BASE = import.meta.env.VITE_API_BASE ?? ''
 export const STATELESS = import.meta.env.VITE_API_MODE === 'stateless'
 const MAX_UPLOAD_DIM = 1600 // px; keeps Photo A well under Vercel's 4.5 MB request body limit
 const MAX_UPLOAD_BYTES = 3.5 * 2 ** 20
@@ -19,8 +19,13 @@ const form = (file) => { const f = new FormData(); f.append('file', file); retur
 const common = {
   health: () => call('/api/health'),
   catalogue: () => call('/api/v1/catalogue'),
+  models: () => call('/api/models'),
+  caseMetadata: (dataset, caseId) => call(`/api/models/case/${dataset}/${caseId}/metadata`),
+  caseTeeth: (dataset, caseId) => call(`/api/models/case/${dataset}/${caseId}/teeth`),
+  caseToothMesh: (dataset, caseId, fdi) => call(`/api/models/case/${dataset}/${caseId}/tooth/${fdi}/mesh`),
+  toothObjUrl: (dataset, caseId, fdi) => `${BASE}/api/models/case/${dataset}/${caseId}/tooth/${fdi}/obj`,
   sample: async (name) => { const r = await fetch(`${BASE}/api/samples/${name}`); if (!r.ok) throw new Error('demo sample not available'); return r.blob() },
-  mesh: (modelId, faces = 12000) => call(`/api/models/${modelId.replace(':', '/')}/mesh?target_faces=${faces}`),
+  mesh: (modelId, faces = 40000) => call(`/api/models/${modelId.replace(':', '/')}/mesh?target_faces=${faces}`),
 }
 
 // ------------------------------------------------------------------ stateful (server keeps sessions)

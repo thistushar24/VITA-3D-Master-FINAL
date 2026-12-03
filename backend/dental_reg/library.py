@@ -50,7 +50,9 @@ def model_features(a: Arch) -> dict:
     t = a.teeth
     if 13 in t and 23 in t:
         f["canine_distance_mm"] = float(np.linalg.norm(t[13] - t[23]))
-    for fdi in (11, 21):
+    elif 43 in t and 33 in t:
+        f["canine_distance_mm"] = float(np.linalg.norm(t[43] - t[33]))
+    for fdi in (11, 21, 41, 31):
         if fdi in t:
             vs = V[np.unique(a.faces[a.face_tooth == fdi])]
             f[f"incisor_{fdi}_width_mm"] = float(np.ptp(vs[:, 0]))

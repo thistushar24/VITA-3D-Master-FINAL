@@ -48,35 +48,41 @@ def rank_models(mask_upper, canines, catalogue, lib_dir, img_shape, fov_deg=40.0
     K = core.intrinsics(w, h, fov_deg)
     photo, photo_w = _norm_crop(mask_upper)
     r_photo = _canine_ratio(canines, photo_w)
-    cands = [e for e in catalogue if e["jaw"] == jaw]
+    cands = [e for e in catalogue if e.get("jaw", "upper") == jaw]
     if not cands:
         raise InputError(f"The model catalogue has no {jaw}-arch models")
+
+    # Reference canines: upper (13, 23) or lower (43, 33)
+    c_right, c_left = (13, 23) if jaw == "upper" else (43, 33)
+
     rows = []
     for e in cands:
         a = loader(e)
-        base = core.initial_pose(a, w, h, K)
-        sil = core.silhouette(a.vertices, a.faces, base, K, w, h, a.face_tooth)
+        a_fast = core.decimate(a, 2500)
+        base = core.initial_pose(a_fast, w, h, K)
+        sil = core.silhouette(a_fast.vertices, a_fast.faces, base, K, w, h, a_fast.face_tooth)
         sh = _norm_crop(sil)
-        if sh is None or 13 not in a.teeth or 23 not in a.teeth:
+        if sh is None or c_right not in a_fast.teeth or c_left not in a_fast.teeth:
             canine_score, shape_iou, r_model = 0.0, 0.0, None
             if sh is not None:
                 shape_iou = float(np.logical_and(sh[0], photo).sum() / np.logical_or(sh[0], photo).sum())
         else:
-            uv, _, _ = core.project(np.array([a.teeth[13], a.teeth[23]]), base, K)
+            uv, _, _ = core.project(np.array([a_fast.teeth[c_right], a_fast.teeth[c_left]]), base, K)
             r_model = _canine_ratio(uv, sh[1])
             canine_score = max(0.0, 1 - abs(r_model - r_photo) / r_photo)
             shape_iou = float(np.logical_and(sh[0], photo).sum() / np.logical_or(sh[0], photo).sum())
         s1 = WEIGHTS["s1_shape"] * shape_iou + WEIGHTS["s1_canine"] * canine_score
-        rows.append({"id": e["id"], "classification": e["classification"], "shape_iou": shape_iou,
-                     "canine_ratio_model": r_model, "canine_ratio_score": canine_score, "stage1": s1})
+        rows.append({"id": e["id"], "name": e.get("name", e["id"]), "classification": e.get("classification", "complete_arch"),
+                     "shape_iou": shape_iou, "canine_ratio_model": r_model, "canine_ratio_score": canine_score, "stage1": s1})
     rows.sort(key=lambda r: (r["classification"] != "complete_arch", -r["stage1"], r["id"]))
-    cfg = core.RegConfig(polish_widths=(320,), max_nfev=80)
+    cfg = core.RegConfig(polish_widths=(320,), max_nfev=35, n_model_pts=150, n_mask_pts=150)
     by_id = {e["id"]: e for e in cands}
     for r in rows[:top_k]:
         a = loader(by_id[r["id"]])
-        lm = [(13, tuple(canines[0])), (23, tuple(canines[1]))] if 13 in a.teeth and 23 in a.teeth else []
+        a_dec = core.decimate(a, 5000)
+        lm = [(c_right, tuple(canines[0])), (c_left, tuple(canines[1]))] if c_right in a_dec.teeth and c_left in a_dec.teeth else []
         try:
-            pose, rep = core.register(a, img_shape, K, landmarks=lm, mask=mask_upper, cfg=cfg)
+            pose, rep = core.register(a_dec, img_shape, K, landmarks=lm, mask=mask_upper, cfg=cfg)
             iou = rep["metrics"]["silhouette_iou"]
             rm = rep["metrics"].get("landmark_rmse_px")
         except InputError:

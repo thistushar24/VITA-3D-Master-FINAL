@@ -78,3 +78,58 @@ export function projectVerts(V, pose, K, near = 1) {
   }
   return { uv, z }
 }
+
+export function pinhole(w, h, fov = 40) {
+  const f = (w / 2) / Math.tan((fov * Math.PI) / 360)
+  return [
+    [f, 0, w / 2],
+    [0, f, h / 2],
+    [0, 0, 1]
+  ]
+}
+
+// Compute a Photo B base pose for a single arch from its Photo A alignment and Photo B mouth crop.
+export function basePoseForB(mesh, alignment, crop, KB) {
+  if (!mesh || !alignment || !crop || !KB) return null
+  const pa = poseFromJson(alignment.pose)
+  let xmin = 1e9, xmax = -1e9
+  for (let i = 0; i < mesh.vertices.length; i += 3) {
+    xmin = Math.min(xmin, mesh.vertices[i])
+    xmax = Math.max(xmax, mesh.vertices[i])
+  }
+  const tz = (KB[0][0] * (xmax - xmin)) / (0.75 * crop[2])
+  const cxc = crop[0] + crop[2] / 2
+  const cyc = crop[1] + crop[3] / 2
+  return {
+    R: pa.R,
+    t: [
+      ((cxc - KB[0][2]) * tz) / KB[0][0],
+      ((cyc - KB[1][2]) * tz) / KB[1][1],
+      tz
+    ],
+    scale: 1,
+    center: pa.center
+  }
+}
+
+// Compute Photo B base pose for the lower arch relative to the upper Photo B base pose,
+// preserving the occlusal relationship established in Photo A.
+export function relativeLowerPoseForB(baseUpperB, alignmentA, alignmentALower, meshLower, crop, KB) {
+  if (!alignmentALower) return null
+  if (!baseUpperB || !alignmentA) {
+    return basePoseForB(meshLower, alignmentALower, crop, KB)
+  }
+  const pa = poseFromJson(alignmentA.pose)
+  const pl = poseFromJson(alignmentALower.pose)
+  const depthRatio = pa.t[2] / Math.max(pl.t[2], 1e-3)
+  const dxMouth = (pl.t[0] * depthRatio - pa.t[0]) / Math.max(pa.scale, 1e-3)
+  const dyMouth = (pl.t[1] * depthRatio - pa.t[1]) / Math.max(pa.scale, 1e-3)
+  const relScale = (pl.scale / Math.max(pl.t[2], 1e-3)) / (pa.scale / Math.max(pa.t[2], 1e-3))
+  return {
+    R: pl.R,
+    t: [baseUpperB.t[0] + dxMouth * baseUpperB.scale, baseUpperB.t[1] + dyMouth * baseUpperB.scale, baseUpperB.t[2]],
+    scale: baseUpperB.scale * relScale,
+    center: pl.center
+  }
+}
+

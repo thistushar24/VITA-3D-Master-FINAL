@@ -1,381 +1,655 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api } from './api.js'
-import Viewer from './Viewer.jsx'
-import { drawMesh } from './draw.js'
-import { applyToothOffsets, composePose, poseFromJson, poseToJson } from './geom.js'
+import React, { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import Header from './components/Header.jsx'
+import Stepper from './components/Stepper.jsx'
+import CaseUpload from './components/CaseUpload.jsx'
+import DetectionAnalysis from './components/DetectionAnalysis.jsx'
+import ModelSelection from './components/ModelSelection.jsx'
+import AlignmentView from './components/AlignmentView.jsx'
+import ToothEditor from './components/ToothEditor.jsx'
+import SmileSimulation from './components/SmileSimulation.jsx'
+import ComparisonExport from './components/ComparisonExport.jsx'
 
-const STEPS = ['1 Input', '2 Markers & boundaries', '3 3D viewer', '4 Alignment', '5 Tooth editing', '6 Results']
-const ZERO = () => ({ rot: [0, 0, 0], t: [0, 0, 0], scale: 1 })
-const fmt = (x, n = 3) => (typeof x === 'number' ? x.toFixed(n) : '—')
+import {
+  applyToothOffsets,
+  composePose,
+  poseFromJson,
+  poseToJson
+} from './geom.js'
+import { v1 } from './api.js'
 
-function useImage(url) {
-  const [img, setImg] = useState(null)
-  useEffect(() => {
-    if (!url) return setImg(null)
-    const i = new Image()
-    i.onload = () => setImg(i)
-    i.src = url
-  }, [url])
-  return img
-}
+const STAGES = [
+  { id: 'upload', title: '1. Case & Photos', desc: 'Case setup and photo intake' },
+  { id: 'analysis', title: '2. Dental Analysis', desc: 'Computer vision tooth detections' },
+  { id: 'match', title: '3. 3D Model Selection', desc: 'Algorithmic arch matching' },
+  { id: 'align_a', title: '4. Photo A Alignment', desc: '2D–3D registration & alignment' },
+  { id: 'edit_3d', title: '5. Tooth Esthetics', desc: 'Individual tooth 3D modifications' },
+  { id: 'sim_b', title: '6. Smile Simulation', desc: 'Independent Photo B positioning' },
+  { id: 'compare', title: '7. Compare & Export', desc: 'Before/after evaluation & export' },
+]
 
-function AlignCanvas({ photo, img, mesh, V, pose, K, alpha, selected, side, wire }) {
-  const a = useRef(), b = useRef()
-  useEffect(() => {
-    if (!img || !mesh || !a.current) return
-    const w = photo.width, h = photo.height
-    const c1 = a.current.getContext('2d')
-    c1.clearRect(0, 0, w, h); c1.drawImage(img, 0, 0, w, h)
-    let ctx = c1
-    if (side && b.current) {
-      ctx = b.current.getContext('2d')
-      ctx.fillStyle = '#1d2024'; ctx.fillRect(0, 0, w, h)
-    }
-    drawMesh(ctx, mesh, V, pose, K, { alpha: side ? 1 : alpha, selected, wire })
-  }, [img, mesh, V, pose, K, alpha, selected, side, wire, photo])
-  return (
-    <div className="row">
-      <canvas ref={a} width={photo.width} height={photo.height} style={{ width: side ? '48%' : '100%', maxWidth: 900, height: 'auto' }} />
-      {side && <canvas ref={b} width={photo.width} height={photo.height} style={{ width: '48%', maxWidth: 900, height: 'auto' }} />}
-    </div>
-  )
-}
-
-function Slider({ label, value, min, max, step, onChange, unit = '' }) {
-  return (
-    <>
-      <label>{label}</label>
-      <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => onChange(+e.target.value)} />
-      <span className="muted">{fmt(value, 2)}{unit}</span>
-    </>
-  )
-}
+const ZERO_DELTA = () => ({ rot: [0, 0, 0], t: [0, 0, 0], scale: 1 })
+const generateCaseId = () => 'CASE-' + Math.random().toString(36).substring(2, 7).toUpperCase()
 
 export default function App() {
-  const [step, setStep] = useState(0)
-  const [err, setErr] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [photo, setPhoto] = useState(null) // {id,width,height,name,url}
-  const [models, setModels] = useState([])
-  const [modelId, setModelId] = useState('')
-  const [lowerId, setLowerId] = useState('')
-  const [mesh, setMesh] = useState(null)
-  const [lowerMesh, setLowerMesh] = useState(null)
-  const [fov, setFov] = useState(40)
-  const [reg, setReg] = useState(null)
-  const [ann, setAnn] = useState({ markers: [], landmarks: [], mask_polygons: [] })
-  const [base, setBase] = useState(null)
-  const [d, setD] = useState(ZERO())
-  const [offsets, setOffsets] = useState({})
-  const [alpha, setAlpha] = useState(0.55)
-  const [side, setSide] = useState(false)
-  const [wire, setWire] = useState(false)
-  const [freeScale, setFreeScale] = useState(false)
-  const [selTooth, setSelTooth] = useState('')
-  const [exported, setExported] = useState(null)
-  const img = useImage(photo?.url)
+  const [currentStage, setCurrentStage] = useState(0)
+  const [completedStages, setCompletedStages] = useState([])
+  const [caseId, setCaseId] = useState(generateCaseId())
+  const [backendStatus, setBackendStatus] = useState('connecting')
+  const [errorMessage, setErrorMessage] = useState('')
+  const [busyLabel, setBusyLabel] = useState('')
 
-  const guard = useCallback(async (fn) => {
-    setErr(''); setBusy(true)
-    try { return await fn() } catch (e) { setErr(e.message) } finally { setBusy(false) }
+  // Photos
+  const [photoA, setPhotoA] = useState(null)
+  const [photoB, setPhotoB] = useState(null)
+  const demoCaninesRef = useRef(null)
+
+  // Backend session & catalogue
+  const [session, setSession] = useState(null)
+  const [catalogue, setCatalogue] = useState([])
+  const [allModels, setAllModels] = useState([])
+  const [jawMode, setJawMode] = useState('both') // 'both' | 'upper' | 'lower'
+  const [registration, setRegistration] = useState(null)
+  const [registrationLower, setRegistrationLower] = useState(null)
+  const [mesh, setMesh] = useState(null)
+  const [meshLower, setMeshLower] = useState(null)
+
+  // Stage 2: Analysis parameters
+  const [fovA, setFovA] = useState(40)
+
+  // Stage 4: Alignment on Photo A parameters
+  const [deltaA, setDeltaA] = useState(ZERO_DELTA())
+  const [deltaLowerA, setDeltaLowerA] = useState(ZERO_DELTA())
+  const [historyA, setHistoryA] = useState({ past: [], future: [] })
+  const [historyLowerA, setHistoryLowerA] = useState({ past: [], future: [] })
+
+  // Stage 5: Tooth editing & VITA Shade parameters
+  const [offsets, setOffsets] = useState({})
+  const [globalShade, setGlobalShade] = useState('BL2')
+  const [globalShadeLower, setGlobalShadeLower] = useState('BL2')
+  const [toothShades, setToothShades] = useState({})
+
+  // Stage 6: Photo B Simulation parameters
+  const [cropB, setCropB] = useState(null)
+  const [isCroppingB, setIsCroppingB] = useState(true)
+  const [fovB, setFovB] = useState(45)
+  const [deltaB, setDeltaB] = useState(ZERO_DELTA())
+  const [deltaLowerB, setDeltaLowerB] = useState(ZERO_DELTA())
+  const [opacityB, setOpacityB] = useState(0.9)
+  const [layerOrderB, setLayerOrderB] = useState('over')
+  const [maskPolygonsB, setMaskPolygonsB] = useState([])
+
+  // Async guard helper
+  const guard = useCallback(async (label, fn) => {
+    setErrorMessage('')
+    setBusyLabel(label)
+    try {
+      return await fn()
+    } catch (e) {
+      setErrorMessage(e.message || String(e))
+      return null
+    } finally {
+      setBusyLabel('')
+    }
   }, [])
 
-  useEffect(() => { api.models().then((r) => setModels(r.models)).catch((e) => setErr(e.message)) }, [])
+  // Check health and load 3D model catalogue
   useEffect(() => {
-    setMesh(null); setReg(null); setExported(null)
-    if (modelId) guard(async () => setMesh(await api.mesh(modelId)))
-  }, [modelId])
-  useEffect(() => {
-    setLowerMesh(null)
-    if (lowerId) guard(async () => setLowerMesh(await api.mesh(lowerId)))
-  }, [lowerId])
+    v1.health()
+      .then(() => setBackendStatus('connected'))
+      .catch(() => setBackendStatus('error'))
 
-  const K = reg?.camera.K
-  const pose = useMemo(() => (base ? composePose(base, d) : null), [base, d])
-  const V = useMemo(() => (mesh ? applyToothOffsets(Float32Array.from(mesh.vertices), mesh.faces, mesh.face_tooth, mesh.teeth, offsets) : null), [mesh, offsets])
+    v1.catalogue()
+      .then((res) => setCatalogue(res.models || []))
+      .catch((e) => setErrorMessage(`Dental model catalogue unreachable: ${e.message}`))
 
-  const adopt = (r) => { setReg(r); setBase(poseFromJson(r.pose)); setD(ZERO()); setOffsets(r.tooth_offsets || {}) }
+    v1.models()
+      .then((res) => setAllModels(res.models || []))
+      .catch((e) => console.warn(`Models list unreachable: ${e.message}`))
+  }, [])
 
-  const ready = photo && mesh
-  const ensureReg = () => guard(async () => {
-    if (reg || !ready) return
-    adopt(await api.createReg({ image_id: photo.id, model_id: modelId, camera: { fov_deg: fov }, annotations: ann }))
-  })
-  useEffect(() => { if (step >= 1 && ready && !reg) ensureReg() }, [step, ready, reg])
-
-  // -------- step 1 handlers
-  const onPhoto = (f) => f && guard(async () => {
-    const r = await api.uploadImage(f)
-    setPhoto({ ...r, url: URL.createObjectURL(f) }); setReg(null)
-  })
-  const onModel = (f) => f && guard(async () => {
-    const r = await api.uploadModel(f)
-    setModels((await api.models()).models); setModelId(r.id)
-  })
-  const loadSample = () => guard(async () => {
-    const blob = await api.sampleBlob('synthetic_photo.png')
-    const r = await api.uploadImage(new File([blob], 'synthetic_photo.png', { type: 'image/png' }))
-    setPhoto({ ...r, url: URL.createObjectURL(blob) })
-    const a = await (await api.sampleBlob('synthetic_annotations.json')).text()
-    const { _note, ...rest } = JSON.parse(a)
-    setAnn(rest)
-    const up = models.find((m) => m.id.endsWith('upper_01346914'))
-    if (up) setModelId(up.id)
-    setReg(null)
-  })
-
-  // -------- step 2: annotation canvas
-  const [tool, setTool] = useState('landmark')
-  const [lmTooth, setLmTooth] = useState('11')
-  const [draft, setDraft] = useState([])
-  const [show, setShow] = useState({ markers: true, landmarks: true, mask: true })
-  const annCanvas = useRef()
-  useEffect(() => {
-    if (step !== 1 || !img || !annCanvas.current) return
-    const c = annCanvas.current.getContext('2d')
-    c.drawImage(img, 0, 0)
-    const dot = (p, col, label) => {
-      c.fillStyle = col; c.beginPath(); c.arc(p[0], p[1], 6, 0, 7); c.fill()
-      c.font = '16px sans-serif'; c.fillStyle = '#fff'; c.strokeStyle = '#000'; c.lineWidth = 3
-      c.strokeText(label, p[0] + 9, p[1] - 6); c.fillText(label, p[0] + 9, p[1] - 6)
-    }
-    const poly = (pts, col, closed) => {
-      c.strokeStyle = col; c.lineWidth = 3; c.beginPath()
-      pts.forEach((p, i) => (i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])))
-      if (closed) c.closePath()
-      c.stroke()
-    }
-    if (show.mask) { ann.mask_polygons.forEach((p) => poly(p, '#22d3ee', true)); poly(draft, '#fde047', false) }
-    if (show.markers) ann.markers.forEach((m) => dot(m.image_xy, '#f43f5e', m.id))
-    if (show.landmarks) ann.landmarks.forEach((m) => dot(m.image_xy, '#a3e635', String(m.fdi)))
-  }, [step, img, ann, draft, show])
-  const onAnnClick = (e) => {
-    const r = e.currentTarget.getBoundingClientRect()
-    const p = [Math.round(((e.clientX - r.left) * photo.width) / r.width), Math.round(((e.clientY - r.top) * photo.height) / r.height)]
-    if (tool === 'marker') setAnn({ ...ann, markers: [...ann.markers, { id: `M${ann.markers.length + 1}`, image_xy: p }] })
-    else if (tool === 'landmark')
-      setAnn({ ...ann, landmarks: [...ann.landmarks.filter((l) => String(l.fdi) !== lmTooth), { fdi: +lmTooth, image_xy: p }] })
-    else setDraft([...draft, p])
+  // Mark completed stage helper
+  const completeStage = (stageIdx) => {
+    setCompletedStages((prev) => (prev.includes(stageIdx) ? prev : [...prev, stageIdx]))
   }
-  const saveAnn = () => guard(async () => reg && setReg(await api.setAnnotations(reg.id, ann)))
 
-  // -------- step 4 handlers
-  const runAuto = () => guard(async () => {
-    await api.setAnnotations(reg.id, ann)
-    adopt(await api.auto(reg.id, { fix_scale: !freeScale }))
-  })
-  const dirty = d.scale !== 1 || d.rot.some(Boolean) || d.t.some(Boolean) || JSON.stringify(offsets) !== JSON.stringify(reg?.tooth_offsets || {})
-  const sync = async () => {
-    if (!dirty) return // unchanged: keep the automatic result's method/status/metrics
-    const r = await api.transform(reg.id, { pose: poseToJson(pose), tooth_offsets: offsets })
-    setReg(r); setBase(poseFromJson(r.pose)); setD(ZERO())
+  // Reset entire case
+  const handleNewCase = () => {
+    setCaseId(generateCaseId())
+    setCurrentStage(0)
+    setCompletedStages([])
+    setPhotoA(null)
+    setPhotoB(null)
+    demoCaninesRef.current = null
+    setJawMode('both')
+    setSession(null)
+    setRegistration(null)
+    setRegistrationLower(null)
+    setMesh(null)
+    setMeshLower(null)
+    setDeltaA(ZERO_DELTA())
+    setDeltaLowerA(ZERO_DELTA())
+    setHistoryA({ past: [], future: [] })
+    setHistoryLowerA({ past: [], future: [] })
+    setOffsets({})
+    setGlobalShade('BL2')
+    setGlobalShadeLower('BL2')
+    setToothShades({})
+    setCropB(null)
+    setIsCroppingB(true)
+    setDeltaB(ZERO_DELTA())
+    setDeltaLowerB(ZERO_DELTA())
+    setMaskPolygonsB([])
+    setErrorMessage('')
   }
-  const save = () => guard(async () => { await sync(); setExported(null) })
-  const doExport = () => guard(async () => { await sync(); setExported(await api.exportReg(reg.id)) })
-  const loadAlignment = (f) => f && guard(async () => {
-    const doc = JSON.parse(await f.text())
-    if (!photo) throw new Error('Upload the photograph first (Input step), then load the alignment.')
-    adopt(await api.load(doc, photo.id))
-    setModelId(doc.model.id)
-  })
 
-  const hasTeeth = mesh?.tooth_editing
-  const disabled = [false, !ready, !mesh, !reg, !reg, !reg]
-  const ok = !!(reg && mesh && img && K)
+  // Upload handler for Photo A or Photo B
+  const handleUploadPhoto = (role) => (file) => {
+    if (!file) return
+    guard('Uploading photograph…', async () => {
+      const res = await v1.uploadImage(file, role)
+      const photoObj = {
+        ...res,
+        url: URL.createObjectURL(res.blob || file)
+      }
+      if (role === 'A') {
+        setPhotoA(photoObj)
+        demoCaninesRef.current = null
+        setJawMode('both')
+        setSession(null)
+        setRegistration(null)
+        setRegistrationLower(null)
+        setMesh(null)
+        setMeshLower(null)
+      } else {
+        setPhotoB(photoObj)
+      }
+    })
+  }
+
+  // Remove photo handler
+  const handleRemovePhoto = (role) => {
+    if (role === 'A') {
+      setPhotoA(null)
+      setSession(null)
+      setRegistration(null)
+      setRegistrationLower(null)
+      setMesh(null)
+      setMeshLower(null)
+      setCompletedStages([])
+      setCurrentStage(0)
+    } else {
+      setPhotoB(null)
+      setCropB(null)
+    }
+  }
+
+  // Load sample demonstration assets
+  const handleLoadDemo = () => {
+    guard('Loading demonstration dental photographs…', async () => {
+      const blobA = await v1.sample('demo_photo_a.png')
+      const resA = await v1.uploadImage(new File([blobA], 'demo_photo_a.png', { type: 'image/png' }), 'A')
+      setPhotoA({ ...resA, url: URL.createObjectURL(resA.blob || blobA) })
+
+      const blobB = await v1.sample('demo_photo_b.png')
+      const resB = await v1.uploadImage(new File([blobB], 'demo_photo_b.png', { type: 'image/png' }), 'B')
+      setPhotoB({ ...resB, url: URL.createObjectURL(resB.blob || blobB) })
+
+      const annData = JSON.parse(await (await v1.sample('demo_annotations.json')).text())
+      demoCaninesRef.current = annData.canines
+      setJawMode('upper')
+
+      setSession(null)
+      setRegistration(null)
+      setRegistrationLower(null)
+      setMesh(null)
+      setMeshLower(null)
+    })
+  }
+
+  // Step 1 -> Step 2: Start Computer Vision Analysis
+  const handleStartAnalysis = () => {
+    if (!photoA) return
+    guard('Executing tooth region segmentation & landmark estimation…', async () => {
+      let s = await v1.createSession(photoA.id, photoB?.id)
+      if (demoCaninesRef.current) {
+        s = await v1.setAnnotations(s.id, { canines: demoCaninesRef.current })
+      }
+      setSession(s)
+      completeStage(0)
+      setCurrentStage(1)
+    })
+  }
+
+  // Step 2: Update Annotations
+  const handleUpdateAnnotations = async (body, persistToBackend = false) => {
+    if (!session) return
+    if (!persistToBackend) {
+      setSession((prev) => ({
+        ...prev,
+        analysis: { ...prev.analysis, ...body }
+      }))
+      return
+    }
+    guard('', async () => {
+      const updated = await v1.setAnnotations(session.id, body)
+      setSession(updated)
+    })
+  }
+
+  // Step 2 -> Step 3: Run 3D Model Selection
+  const handleRunMatch = () => {
+    if (!session) return
+    guard('Evaluating 3D arch catalogue & ranking candidates…', async () => {
+      const res = await v1.match(session.id, { fov_deg: fovA, jaw: jawMode })
+      setSession(res)
+      setDeltaA(ZERO_DELTA())
+      setDeltaLowerA(ZERO_DELTA())
+      setHistoryA({ past: [], future: [] })
+      setHistoryLowerA({ past: [], future: [] })
+      if (jawMode === 'both') {
+        setRegistration(res.registration)
+        setRegistrationLower(res.registration_lower)
+        const [mUp, mLo] = await Promise.all([
+          res.model_id ? v1.mesh(res.model_id) : Promise.resolve(null),
+          res.model_id_lower ? v1.mesh(res.model_id_lower) : Promise.resolve(null)
+        ])
+        setMesh(mUp)
+        setMeshLower(mLo)
+      } else if (jawMode === 'lower') {
+        setRegistration(null)
+        setMesh(null)
+        setRegistrationLower(res.registration_lower || res.registration)
+        const mLo = await v1.mesh(res.model_id_lower || res.model_id)
+        setMeshLower(mLo)
+      } else {
+        setRegistrationLower(null)
+        setMeshLower(null)
+        setRegistration(res.registration)
+        const mUp = await v1.mesh(res.model_id)
+        setMesh(mUp)
+      }
+      completeStage(1)
+      setCurrentStage(2)
+    })
+  }
+
+  // Step 3: Manual Model Replacement from Catalogue
+  const handleSelectModel = (modelId, jawSlot = null) => {
+    if (!session || !modelId) return
+    guard('Loading and placing replacement 3D arch…', async () => {
+      const res = await v1.replace(session.id, modelId, jawSlot)
+      setSession(res)
+      const resolvedJaw = jawSlot || res.registration?.model?.jaw || 'upper'
+      if (resolvedJaw === 'lower') {
+        setRegistrationLower(res.registration_lower || res.registration)
+        const mLo = await v1.mesh(res.model_id_lower || modelId)
+        setMeshLower(mLo)
+        setDeltaLowerA(ZERO_DELTA())
+        setHistoryLowerA({ past: [], future: [] })
+      } else {
+        setRegistration(res.registration)
+        const mUp = await v1.mesh(res.model_id || modelId)
+        setMesh(mUp)
+        setDeltaA(ZERO_DELTA())
+        setHistoryA({ past: [], future: [] })
+      }
+    })
+  }
+
+  // Step 3 -> Step 4: Proceed to Alignment
+  const handleProceedToAlignment = () => {
+    completeStage(2)
+    setCurrentStage(3)
+  }
+
+  // Calculated poses for Photo A
+  const baseA = useMemo(() => (registration ? poseFromJson(registration.pose) : null), [registration])
+  const poseA = useMemo(() => (baseA ? composePose(baseA, deltaA) : null), [baseA, deltaA])
+  const baseLowerA = useMemo(() => (registrationLower ? poseFromJson(registrationLower.pose) : null), [registrationLower])
+  const poseLowerA = useMemo(() => (baseLowerA ? composePose(baseLowerA, deltaLowerA) : null), [baseLowerA, deltaLowerA])
+
+  // Snap history before manual delta adjustment
+  const handleSnapHistory = (target = 'both') => {
+    if (target === 'upper' || target === 'both') {
+      setHistoryA((h) => ({ past: [...h.past.slice(-30), deltaA], future: [] }))
+    }
+    if (target === 'lower' || target === 'both') {
+      setHistoryLowerA((h) => ({ past: [...h.past.slice(-30), deltaLowerA], future: [] }))
+    }
+  }
+
+  const handleUndoAlignment = (target = 'both') => {
+    if (target === 'upper' || target === 'both') {
+      setHistoryA((h) => {
+        if (!h.past.length) return h
+        const prevDelta = h.past[h.past.length - 1]
+        setDeltaA(prevDelta)
+        return { past: h.past.slice(0, -1), future: [deltaA, ...h.future] }
+      })
+    }
+    if (target === 'lower' || target === 'both') {
+      setHistoryLowerA((h) => {
+        if (!h.past.length) return h
+        const prevDelta = h.past[h.past.length - 1]
+        setDeltaLowerA(prevDelta)
+        return { past: h.past.slice(0, -1), future: [deltaLowerA, ...h.future] }
+      })
+    }
+  }
+
+  const handleRedoAlignment = (target = 'both') => {
+    if (target === 'upper' || target === 'both') {
+      setHistoryA((h) => {
+        if (!h.future.length) return h
+        const nextDelta = h.future[0]
+        setDeltaA(nextDelta)
+        return { past: [...h.past, deltaA], future: h.future.slice(1) }
+      })
+    }
+    if (target === 'lower' || target === 'both') {
+      setHistoryLowerA((h) => {
+        if (!h.future.length) return h
+        const nextDelta = h.future[0]
+        setDeltaLowerA(nextDelta)
+        return { past: [...h.past, deltaLowerA], future: h.future.slice(1) }
+      })
+    }
+  }
+
+  const handleResetAlignment = (target = 'both') => {
+    handleSnapHistory(target)
+    if (target === 'upper' || target === 'both') setDeltaA(ZERO_DELTA())
+    if (target === 'lower' || target === 'both') setDeltaLowerA(ZERO_DELTA())
+  }
+
+  // Step 4 -> Step 5: Confirm Alignment
+  const handleConfirmAlignment = () => {
+    if (!session) return
+    const isDirty = deltaA.scale !== 1 || deltaA.rot.some(Boolean) || deltaA.t.some(Boolean)
+    const isDirtyLower = deltaLowerA.scale !== 1 || deltaLowerA.rot.some(Boolean) || deltaLowerA.t.some(Boolean)
+    const body = {}
+    if (isDirty && poseA) body.pose = poseToJson(poseA)
+    if (isDirtyLower && poseLowerA) body.pose_lower = poseToJson(poseLowerA)
+    guard('Persisting confirmed alignment and creating working copy…', async () => {
+      const updated = await v1.confirm(session.id, body)
+      setSession(updated)
+      completeStage(3)
+      setCurrentStage(4)
+    })
+  }
+
+  // Step 5: Save Version
+  const handleSaveVersion = (note) => {
+    if (!session) return
+    guard('Saving design version…', async () => {
+      const updated = await v1.saveVersion(session.id, offsets, note)
+      setSession(updated)
+    })
+  }
+
+  // Step 5: Restore Version
+  const handleRestoreVersion = (versionNum) => {
+    if (!session) return
+    guard(`Restoring version v${versionNum}…`, async () => {
+      const targetVer = session.versions.find((v) => v.n === versionNum)
+      const updated = await v1.restore(session.id, versionNum)
+      setSession(updated)
+      setOffsets(targetVer?.tooth_offsets || {})
+    })
+  }
+
+  // Step 5 -> Step 6: Proceed to Photo B
+  const handleProceedToPhotoB = () => {
+    if (!photoB) return
+    if (!cropB) {
+      setCropB([
+        Math.round(photoB.width * 0.15),
+        Math.round(photoB.height * 0.3),
+        Math.round(photoB.width * 0.7),
+        Math.round(photoB.height * 0.4)
+      ])
+    }
+    completeStage(4)
+    setCurrentStage(5)
+  }
+
+  // Step 6: Save Photo B Placement
+  const handleSavePlacementB = () => {
+    if (!session || !cropB) return
+    guard('Saving Photo B placement to session…', async () => {
+      const updated = await v1.photoB(session.id, {
+        crop: cropB,
+        fov_deg: fovB,
+        opacity: opacityB,
+        layer: layerOrderB,
+        mask_polygons: maskPolygonsB,
+        delta_lower: meshLower ? deltaLowerB : null,
+        version: session.versions?.length || 1
+      })
+      setSession(updated)
+    })
+  }
+
+  // Step 6 -> Step 7: Proceed to Compare & Export
+  const handleProceedToCompare = () => {
+    handleSavePlacementB()
+    completeStage(5)
+    setCurrentStage(6)
+  }
+
+  // Deformed vertices for active edits
+  const Vedit = useMemo(() => {
+    if (!mesh) return null
+    return applyToothOffsets(Float32Array.from(mesh.vertices), mesh.faces, mesh.face_tooth, mesh.teeth, offsets)
+  }, [mesh, offsets])
+
+  const VeditLower = useMemo(() => {
+    if (!meshLower) return null
+    return applyToothOffsets(Float32Array.from(meshLower.vertices), meshLower.faces, meshLower.face_tooth, meshLower.teeth, offsets)
+  }, [meshLower, offsets])
+
+  const hasAlignedAny = Boolean(session?.alignment_a || session?.alignment_a_lower)
+  const canUndoAny = historyA.past.length > 0 || historyLowerA.past.length > 0
+  const canRedoAny = historyA.future.length > 0 || historyLowerA.future.length > 0
 
   return (
     <>
-      <header><h1>Dental photograph ↔ 3D model alignment <span className="muted">(research prototype)</span></h1></header>
-      <div className="banner">
-        The 3D model is a template/prior fitted to the photograph. A single photo cannot determine a patient’s true tooth geometry — results are
-        estimates, not clinical measurements, and not a patient-specific reconstruction.
+      <Header
+        caseId={caseId}
+        backendStatus={backendStatus}
+        onNewCase={handleNewCase}
+        isBusy={!!busyLabel}
+      />
+
+      <div className="clinical-disclaimer">
+        <span>
+          ⚕ <strong>Clinical Visualization Notice:</strong> 3D models are template priors fitted to patient photographs. Outcomes are simulations for treatment communication, not clinical predictions.
+        </span>
+        <span style={{ fontSize: 11, opacity: 0.85 }}>VITA 3D Master Integration</span>
       </div>
-      <nav>{STEPS.map((s, i) => <button key={s} className={step === i ? 'on' : ''} disabled={disabled[i]} onClick={() => setStep(i)}>{s}</button>)}</nav>
-      <main>
-        {err && <div className="card err" role="alert">⚠ {err}</div>}
 
-        {step === 0 && (
-          <div className="card">
-            <h3>Photograph</h3>
-            <input type="file" accept=".png,.jpg,.jpeg" onChange={(e) => onPhoto(e.target.files[0])} />{' '}
-            <button className="s" onClick={loadSample} disabled={busy || !models.length}>Load synthetic demo (photo + annotations + upper model)</button>
-            {photo && <p className="muted">{photo.name} — {photo.width}×{photo.height}px</p>}
-            {photo && <img src={photo.url} alt="uploaded" style={{ maxWidth: 520, border: '1px solid var(--line)' }} />}
-            <h3>3D dental model</h3>
-            <select value={modelId} onChange={(e) => setModelId(e.target.value)}>
-              <option value="">— select model —</option>
-              {models.map((m) => <option key={m.id} value={m.id}>{m.name} ({m.jaw}, {m.format})</option>)}
-            </select>{' '}
-            <input type="file" accept=".obj,.ply,.stl" onChange={(e) => onModel(e.target.files[0])} />
-            {modelId && <p className="muted">Selected: <b>{models.find((m) => m.id === modelId)?.name}</b> · {models.find((m) => m.id === modelId)?.format} · units mm
-              {mesh && !hasTeeth && <span className="warn"> · single mesh: tooth editing unavailable</span>}</p>}
-            <h3>Camera</h3>
-            <label>Approximate horizontal field of view (°): <input type="number" min="5" max="120" value={fov} onChange={(e) => { setFov(+e.target.value); setReg(null) }} style={{ width: 70 }} /></label>
-            <p className="muted">No camera calibration is available, so an approximate pinhole camera is used. Calibrated intrinsics can be supplied via the API (<code>camera.K</code>).</p>
-            <p>{ready ? <button className="p" onClick={() => setStep(1)}>Next →</button> : <span className="muted">Select a photograph and a model to continue.</span>}</p>
+      <Stepper
+        stages={STAGES}
+        currentStage={currentStage}
+        completedStages={completedStages}
+        onSelectStage={(idx) => setCurrentStage(idx)}
+      />
+
+      <main className="app-main">
+        {busyLabel && (
+          <div className="clinical-alert loading" role="status">
+            <span>⏳ {busyLabel}</span>
           </div>
         )}
 
-        {step === 1 && photo && (
-          <div className="card">
-            <div className="row">
-              <div>
-                <div className="stage">
-                  <canvas ref={annCanvas} width={photo.width} height={photo.height} onClick={onAnnClick} style={{ cursor: 'crosshair', width: '100%', maxWidth: 900 }} />
-                </div>
-              </div>
-              <div style={{ minWidth: 280 }}>
-                <p>Tool:{' '}
-                  <select value={tool} onChange={(e) => setTool(e.target.value)}>
-                    <option value="landmark">Tooth landmark (tooth centre)</option>
-                    <option value="marker">Reference marker</option>
-                    <option value="polygon">Tooth region outline</option>
-                  </select>
-                </p>
-                {tool === 'landmark' && (
-                  <p>Tooth (FDI):{' '}
-                    <select value={lmTooth} onChange={(e) => setLmTooth(e.target.value)}>
-                      {Object.keys(mesh?.teeth || {}).map((t) => <option key={t}>{t}</option>)}
-                    </select>
-                    <span className="muted"> click the visual centre of that tooth. ≥4 landmarks enable pose-from-correspondence (PnP).</span>
-                  </p>
-                )}
-                {tool === 'polygon' && (
-                  <p>{draft.length} points <button className="s" disabled={draft.length < 3} onClick={() => { setAnn({ ...ann, mask_polygons: [...ann.mask_polygons, draft] }); setDraft([]) }}>Close outline</button>{' '}
-                    <button className="s" onClick={() => setDraft([])}>Clear draft</button></p>
-                )}
-                <p>
-                  {['markers', 'landmarks', 'mask'].map((k) => <label key={k} style={{ marginRight: 10 }}><input type="checkbox" checked={show[k]} onChange={(e) => setShow({ ...show, [k]: e.target.checked })} /> {k}</label>)}
-                </p>
-                <p className="muted">Markers are recorded for scale/reference but are not used for pose unless their physical 3D arrangement is supplied. Tooth outlines are drawn manually here (no automatic segmentation is bundled).</p>
-                <table><tbody>
-                  {ann.markers.map((m, i) => <tr key={m.id}><td>marker {m.id}</td><td>{m.image_xy.join(', ')}</td><td><button className="s" onClick={() => setAnn({ ...ann, markers: ann.markers.filter((_, j) => j !== i) })}>×</button></td></tr>)}
-                  {ann.landmarks.map((m, i) => <tr key={m.fdi}><td>tooth {m.fdi}</td><td>{m.image_xy.join(', ')}</td><td><button className="s" onClick={() => setAnn({ ...ann, landmarks: ann.landmarks.filter((_, j) => j !== i) })}>×</button></td></tr>)}
-                  {ann.mask_polygons.map((p, i) => <tr key={i}><td>outline {i + 1}</td><td>{p.length} pts</td><td><button className="s" onClick={() => setAnn({ ...ann, mask_polygons: ann.mask_polygons.filter((_, j) => j !== i) })}>×</button></td></tr>)}
-                </tbody></table>
-                <p><button className="p" onClick={saveAnn} disabled={busy || !reg}>Send annotations to backend</button>{' '}
-                  <button className="s" onClick={() => setStep(2)}>Next →</button></p>
-              </div>
-            </div>
+        {errorMessage && (
+          <div className="clinical-alert err" role="alert">
+            <span>⚠ {errorMessage}</span>
           </div>
         )}
 
-        {step === 2 && mesh && (
-          <div className="card">
-            <p>
-              <label><input type="checkbox" checked={wire} onChange={(e) => setWire(e.target.checked)} /> wireframe</label>{' '}
-              Second arch (display only):{' '}
-              <select value={lowerId} onChange={(e) => setLowerId(e.target.value)}>
-                <option value="">none</option>
-                {models.filter((m) => m.id !== modelId).map((m) => <option key={m.id} value={m.id}>{m.name} ({m.jaw})</option>)}
-              </select>
-            </p>
-            <Viewer meshes={[mesh, ...(lowerMesh ? [lowerMesh] : [])]} wireframe={wire} selected={null} />
-            <p className="muted">Arches are shown side by side; no occlusal relationship between them is implied. Drag to rotate, right-drag to pan, wheel to zoom.</p>
-            <button className="p" onClick={() => setStep(3)}>Next →</button>
-          </div>
+        {/* STAGE 0: Case Setup & Photo Upload */}
+        {currentStage === 0 && (
+          <CaseUpload
+            photoA={photoA}
+            photoB={photoB}
+            onUpload={handleUploadPhoto}
+            onRemovePhoto={handleRemovePhoto}
+            onLoadDemo={handleLoadDemo}
+            onProceed={handleStartAnalysis}
+            isBusy={!!busyLabel}
+            catalogueCount={allModels.length || catalogue.length}
+          />
         )}
 
-        {step === 3 && ok && pose && (
-          <div className="card">
-            <div className="row">
-              <div style={{ flex: '1 1 520px' }}>
-                <AlignCanvas photo={photo} img={img} mesh={mesh} V={V} pose={pose} K={K} alpha={alpha} selected={null} side={side} wire={wire} />
-              </div>
-              <div>
-                <div className="ctl">
-                  <Slider label="Opacity" value={alpha} min={0} max={1} step={0.05} onChange={setAlpha} />
-                  <Slider label="Move X" value={d.t[0]} min={-40} max={40} step={0.1} unit=" mm" onChange={(v) => setD({ ...d, t: [v, d.t[1], d.t[2]] })} />
-                  <Slider label="Move Y" value={d.t[1]} min={-40} max={40} step={0.1} unit=" mm" onChange={(v) => setD({ ...d, t: [d.t[0], v, d.t[2]] })} />
-                  <Slider label="Depth Z" value={d.t[2]} min={-60} max={60} step={0.1} unit=" mm" onChange={(v) => setD({ ...d, t: [d.t[0], d.t[1], v] })} />
-                  <Slider label="Tilt (X)" value={d.rot[0]} min={-30} max={30} step={0.1} unit="°" onChange={(v) => setD({ ...d, rot: [v, d.rot[1], d.rot[2]] })} />
-                  <Slider label="Turn (Y)" value={d.rot[1]} min={-30} max={30} step={0.1} unit="°" onChange={(v) => setD({ ...d, rot: [d.rot[0], v, d.rot[2]] })} />
-                  <Slider label="Roll (Z)" value={d.rot[2]} min={-30} max={30} step={0.1} unit="°" onChange={(v) => setD({ ...d, rot: [d.rot[0], d.rot[1], v] })} />
-                  <Slider label="Scale" value={d.scale} min={0.8} max={1.25} step={0.005} unit="×" onChange={(v) => setD({ ...d, scale: v })} />
-                </div>
-                <p>
-                  <label><input type="checkbox" checked={side} onChange={(e) => setSide(e.target.checked)} /> side-by-side</label>{' '}
-                  <label><input type="checkbox" checked={wire} onChange={(e) => setWire(e.target.checked)} /> wireframe</label>
-                </p>
-                <p>
-                  <button className="s" onClick={() => { setD(ZERO()); setOffsets({}) }}>Reset adjustments</button>{' '}
-                  <button className="s" onClick={() => guard(async () => adopt(await api.createReg({ image_id: photo.id, model_id: modelId, camera: { fov_deg: fov }, annotations: ann })))}>Reset to initial pose</button>
-                </p>
-                <p>
-                  <button className="p" onClick={runAuto} disabled={busy}>Run automatic alignment</button>{' '}
-                  <label><input type="checkbox" checked={freeScale} onChange={(e) => setFreeScale(e.target.checked)} /> allow scale change</label>
-                </p>
-                <p className="muted">Automatic mode needs ≥4 tooth landmarks (PnP) or a tooth-region outline (silhouette fit); with neither, align manually.</p>
-                <p><button className="s" onClick={save} disabled={busy}>Save alignment</button>{' '}<button className="s" onClick={() => setStep(5)}>Results →</button></p>
-                {reg.report && <p className={reg.report.status === 'ok' || reg.report.status === 'manual' ? '' : 'warn'}>
-                  <b>{reg.report.method}</b> · {reg.report.status}{(reg.report.notes || []).map((n) => <Fragment key={n}><br />• {n}</Fragment>)}</p>}
-              </div>
-            </div>
-          </div>
+        {/* STAGE 1: Computer Vision Detection & Analysis */}
+        {currentStage === 1 && photoA && session && (
+          <DetectionAnalysis
+            photoA={photoA}
+            analysis={session.analysis}
+            onUpdateAnnotations={handleUpdateAnnotations}
+            onRunMatch={handleRunMatch}
+            fov={fovA}
+            onChangeFov={setFovA}
+            jawMode={jawMode}
+            onChangeJawMode={setJawMode}
+            isBusy={!!busyLabel}
+          />
         )}
 
-        {step === 4 && ok && pose && (
-          <div className="card">
-            {!hasTeeth ? (
-              <p className="warn">Individual tooth editing is disabled: the selected model is a single mesh, so teeth cannot be moved independently.</p>
-            ) : (
-              <div className="row">
-                <div style={{ flex: '1 1 520px' }}>
-                  <AlignCanvas photo={photo} img={img} mesh={mesh} V={V} pose={pose} K={K} alpha={alpha} selected={selTooth} side={false} wire={wire} />
-                </div>
-                <div>
-                  <p>Tooth:{' '}
-                    <select value={selTooth} onChange={(e) => setSelTooth(e.target.value)}>
-                      <option value="">— select —</option>
-                      {Object.keys(mesh.teeth).map((t) => <option key={t}>{t}</option>)}
-                    </select>{' '}(highlighted in orange)</p>
-                  {selTooth && (() => {
-                    const o = offsets[selTooth] || { t: [0, 0, 0], r: [0, 0, 0] }
-                    const set = (k, i, v) => { const n = { t: [...o.t], r: [...o.r] }; n[k][i] = v; setOffsets({ ...offsets, [selTooth]: n }) }
-                    return (
-                      <div className="ctl">
-                        {['X', 'Y', 'Z'].map((a, i) => <Slider key={'t' + a} label={`Move ${a}`} value={o.t[i]} min={-5} max={5} step={0.05} unit=" mm" onChange={(v) => set('t', i, v)} />)}
-                        {['X', 'Y', 'Z'].map((a, i) => <Slider key={'r' + a} label={`Rotate ${a}`} value={o.r[i]} min={-30} max={30} step={0.5} unit="°" onChange={(v) => set('r', i, v)} />)}
-                        <button className="s" onClick={() => { const { [selTooth]: _, ...rest } = offsets; setOffsets(rest) }}>Reset tooth</button>
-                      </div>
-                    )
-                  })()}
-                  <p className="muted">Offsets are in model axes (mm / degrees about the tooth centre) and are exported with the alignment. Neighbouring teeth are not pushed aside.</p>
-                  <button className="s" onClick={() => setOffsets({})}>Reset all teeth</button>
-                </div>
-              </div>
-            )}
-          </div>
+        {/* STAGE 2: 3D Model Selection & Inspection */}
+        {currentStage === 2 && session && (
+          <ModelSelection
+            matchResult={session.match}
+            matchResultLower={session.match_lower}
+            selectedModelId={session.model_id}
+            selectedModelIdLower={session.model_id_lower}
+            selectedMesh={mesh}
+            selectedMeshLower={meshLower}
+            jawMode={jawMode}
+            catalogue={catalogue}
+            allModels={allModels}
+            onSelectModel={handleSelectModel}
+            onProceedToAlignment={handleProceedToAlignment}
+            isBusy={!!busyLabel}
+          />
         )}
 
-        {step === 5 && ok && pose && (
-          <div className="card">
-            <p><b>Status:</b> {reg.status} · mode <b>{reg.mode}</b>{' '}
-              {!reg.camera.calibrated && <span className="warn">· approximate camera (FOV {fmt(reg.camera.fov_deg, 1)}°, not calibrated)</span>}
-              {reg.mode !== 'auto' && <span className="warn"> · manually adjusted — approximate</span>}</p>
-            <div className="row">
-              <div style={{ flex: '1 1 560px' }}>
-                <AlignCanvas photo={photo} img={img} mesh={mesh} V={V} pose={pose} K={K} alpha={alpha} selected={null} side={true} wire={wire} />
-                <p className="muted">Left: original photograph. Right: aligned model. Switch to overlay in the Alignment step.</p>
-              </div>
-              <div>
-                <h4>Available metrics</h4>
-                <table><tbody>
-                  <tr><td>Landmark RMSE (px)</td><td>{fmt(reg.report?.metrics?.landmark_rmse_px, 2)}</td></tr>
-                  <tr><td>Silhouette IoU</td><td>{fmt(reg.report?.metrics?.silhouette_iou, 3)}</td></tr>
-                </tbody></table>
-                <p className="muted">“—” means that metric cannot be computed from the annotations provided. Metrics measure agreement with <i>your annotations</i>, not anatomical accuracy.</p>
-                <p><button className="p" onClick={doExport} disabled={busy}>Export</button>{' '}
-                  <label className="s" style={{ cursor: 'pointer' }}>Load alignment JSON <input hidden type="file" accept=".json" onChange={(e) => loadAlignment(e.target.files[0])} /></label></p>
-                {exported && (
-                  <p>
-                    {exported.files.map((f) => <span key={f}><a href={api.exportUrl(reg.id, f)} download>{f}</a>{' · '}</span>)}
-                    <br /><span className="muted">Aligned meshes are in camera coordinates (mm). Original model files are never modified.</span>
-                  </p>
-                )}
-              </div>
-            </div>
-          </div>
+        {/* STAGE 3: Alignment on Photo A */}
+        {currentStage === 3 && photoA && ((registration && mesh && poseA) || (registrationLower && meshLower && poseLowerA)) && (
+          <AlignmentView
+            photoA={photoA}
+            mesh={mesh}
+            poseA={poseA}
+            cameraK={registration?.camera?.K}
+            delta={deltaA}
+            onChangeDelta={setDeltaA}
+            registrationInfo={registration}
+            analysisCanines={session?.analysis?.canines}
+            meshLower={meshLower}
+            poseLowerA={poseLowerA}
+            cameraKLower={registrationLower?.camera?.K}
+            deltaLower={deltaLowerA}
+            onChangeDeltaLower={setDeltaLowerA}
+            registrationInfoLower={registrationLower}
+            analysisCaninesLower={session?.analysis?.canines_lower}
+            onSnapHistory={handleSnapHistory}
+            onUndo={handleUndoAlignment}
+            onRedo={handleRedoAlignment}
+            canUndo={canUndoAny}
+            canRedo={canRedoAny}
+            onReset={handleResetAlignment}
+            onConfirmAlignment={handleConfirmAlignment}
+            isBusy={!!busyLabel}
+            globalShade={globalShade}
+            globalShadeLower={globalShadeLower}
+          />
+        )}
+
+        {/* STAGE 4: 3D Model Working Copy & Tooth Editing */}
+        {currentStage === 4 && (mesh || meshLower) && hasAlignedAny && (
+          <ToothEditor
+            mesh={mesh}
+            meshLower={meshLower}
+            offsets={offsets}
+            onChangeOffsets={setOffsets}
+            versions={session.versions}
+            onSaveVersion={handleSaveVersion}
+            onRestoreVersion={handleRestoreVersion}
+            onProceedToPhotoB={handleProceedToPhotoB}
+            photoB={photoB}
+            onUploadPhotoB={handleUploadPhoto('B')}
+            isBusy={!!busyLabel}
+            globalShade={globalShade}
+            onChangeGlobalShade={setGlobalShade}
+            globalShadeLower={globalShadeLower}
+            onChangeGlobalShadeLower={setGlobalShadeLower}
+            toothShades={toothShades}
+            onChangeToothShades={setToothShades}
+          />
+        )}
+
+        {/* STAGE 5: Photo B Smile Simulation */}
+        {currentStage === 5 && photoB && (mesh || meshLower) && hasAlignedAny && (
+          <SmileSimulation
+            photoB={photoB}
+            mesh={mesh}
+            Vedit={Vedit}
+            alignmentA={session.alignment_a}
+            meshLower={meshLower}
+            VeditLower={VeditLower}
+            alignmentALower={session.alignment_a_lower}
+            crop={cropB}
+            onChangeCrop={setCropB}
+            isCropping={isCroppingB}
+            setIsCropping={setIsCroppingB}
+            fovB={fovB}
+            onChangeFovB={setFovB}
+            deltaB={deltaB}
+            onChangeDeltaB={setDeltaB}
+            deltaLowerB={deltaLowerB}
+            onChangeDeltaLowerB={setDeltaLowerB}
+            opacityB={opacityB}
+            onChangeOpacityB={setOpacityB}
+            layerOrder={layerOrderB}
+            onChangeLayerOrder={setLayerOrderB}
+            maskPolygons={maskPolygonsB}
+            onChangeMaskPolygons={setMaskPolygonsB}
+            onSavePlacement={handleSavePlacementB}
+            onProceedToCompare={handleProceedToCompare}
+            isBusy={!!busyLabel}
+            globalShade={globalShade}
+            onChangeGlobalShade={setGlobalShade}
+            globalShadeLower={globalShadeLower}
+            onChangeGlobalShadeLower={setGlobalShadeLower}
+            toothShades={toothShades}
+            onChangeToothShades={setToothShades}
+          />
+        )}
+
+        {/* STAGE 6: Before / After Comparison & Final Export */}
+        {currentStage === 6 && photoB && (mesh || meshLower) && hasAlignedAny && (
+          <ComparisonExport
+            photoB={photoB}
+            mesh={mesh}
+            Vedit={Vedit}
+            alignmentA={session.alignment_a}
+            meshLower={meshLower}
+            VeditLower={VeditLower}
+            alignmentALower={session.alignment_a_lower}
+            crop={cropB}
+            fovB={fovB}
+            deltaB={deltaB}
+            deltaLowerB={deltaLowerB}
+            opacityB={opacityB}
+            layerOrder={layerOrderB}
+            maskPolygons={maskPolygonsB}
+            sessionData={session}
+            isBusy={!!busyLabel}
+            globalShade={globalShade}
+            globalShadeLower={globalShadeLower}
+            toothShades={toothShades}
+          />
         )}
       </main>
     </>

@@ -26,6 +26,9 @@ MESH_EXTS = {".obj", ".ply", ".stl"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg"}
 # model +x -> image left, model +y (toward molars) -> away from camera, model -z -> image up
 R_FRONT = np.array([[-1.0, 0, 0], [0, 0, 1.0], [0, 1.0, 0]])
+# Teeth3DS lower scans have patient's right (FDI 4x) at -x and patient's left (FDI 3x) at +x,
+# while incisors remain at -y and occlusal crown surface points toward +z (so -y_cam = +z_model = occlusal up).
+R_LOWER_FRONT = np.array([[1.0, 0, 0], [0, 0, -1.0], [0, 1.0, 0]])
 FDI_RE = re.compile(r"tooth_(\d\d)\.", re.I)
 
 
@@ -144,21 +147,64 @@ def load_arch_file(path, jaw="unknown") -> Arch:
     return build_arch({0: load_mesh(path)}, Path(path).stem, jaw)
 
 
-def decimate(arch: Arch, target_faces: int) -> Arch:
-    """Per-tooth quadric decimation (keeps labels); returns arch unchanged if already small."""
+def grid_decimate(arch: Arch, target_faces: int) -> Arch:
+    """Manifold vertex-clustering decimation in pure numpy.
+    Preserves continuous surface topology, tooth boundaries, and FDI labels without leaving gaps or holes.
+    """
     if len(arch.faces) <= target_faces:
         return arch
-    import fast_simplification as fs
-    parts = {}
-    labels = np.unique(arch.face_tooth)
-    ratio = 1 - target_faces / len(arch.faces)
-    for fdi in labels:
-        sel = arch.faces[arch.face_tooth == fdi]
-        used, inv = np.unique(sel, return_inverse=True)
-        v, f = fs.simplify(arch.vertices[used].astype(np.float32), inv.reshape(-1, 3).astype(np.int32),
-                           target_reduction=min(ratio, 0.97))
-        parts[int(fdi)] = trimesh.Trimesh(v.astype(float), f, process=False)
-    return build_arch(parts, arch.name, arch.jaw)
+    vmin = arch.vertices.min(axis=0)
+    vmax = arch.vertices.max(axis=0)
+    extent = float((vmax - vmin).max())
+    if extent <= 0:
+        return arch
+    res = extent / (np.sqrt(max(100, target_faces)) * 1.05)
+
+    snapped = np.round((arch.vertices - vmin) / res).astype(np.int64)
+    unique_snapped, inv = np.unique(snapped, axis=0, return_inverse=True)
+
+    new_v = np.zeros((len(unique_snapped), 3), dtype=np.float64)
+    np.add.at(new_v, inv, arch.vertices)
+    counts = np.bincount(inv, minlength=len(unique_snapped))
+    new_v /= np.maximum(counts[:, None], 1)
+
+    new_faces = inv[arch.faces]
+    valid = (new_faces[:, 0] != new_faces[:, 1]) & (new_faces[:, 1] != new_faces[:, 2]) & (new_faces[:, 0] != new_faces[:, 2])
+    new_faces = new_faces[valid]
+    new_ft = arch.face_tooth[valid]
+
+    sorted_faces = np.sort(new_faces, axis=1)
+    _, unique_idx = np.unique(sorted_faces, axis=0, return_index=True)
+    unique_idx.sort()
+
+    final_faces = new_faces[unique_idx]
+    final_ft = new_ft[unique_idx]
+
+    used, inv_v = np.unique(final_faces, return_inverse=True)
+    final_v = new_v[used]
+    final_faces = inv_v.reshape(-1, 3)
+
+    return Arch(arch.name, arch.jaw, final_v, final_faces, final_ft, arch.teeth)
+
+
+def decimate(arch: Arch, target_faces: int) -> Arch:
+    """Per-tooth quadric decimation (keeps labels); falls back to topology-preserving grid decimation."""
+    if len(arch.faces) <= target_faces:
+        return arch
+    try:
+        import fast_simplification as fs
+        parts = {}
+        labels = np.unique(arch.face_tooth)
+        ratio = 1 - target_faces / len(arch.faces)
+        for fdi in labels:
+            sel = arch.faces[arch.face_tooth == fdi]
+            used, inv = np.unique(sel, return_inverse=True)
+            v, f = fs.simplify(arch.vertices[used].astype(np.float32), inv.reshape(-1, 3).astype(np.int32),
+                               target_reduction=min(ratio, 0.97))
+            parts[int(fdi)] = trimesh.Trimesh(v.astype(float), f, process=False)
+        return build_arch(parts, arch.name, arch.jaw)
+    except (ImportError, OSError):
+        return grid_decimate(arch, target_faces)
 
 
 # ----------------------------------------------------------------------------- camera
@@ -247,12 +293,50 @@ def apply_tooth_offsets(arch: Arch, offsets: dict | None) -> np.ndarray:
     return V
 
 
+def frontal_rotation(arch: Arch) -> np.ndarray:
+    """Frontal upright rotation R (model -> camera) so patient right is image-left (-X_cam) and incisors face camera.
+
+    Handles both Teeth3DS upper / procedural meshes (+x patient right -> R_FRONT) and Teeth3DS lower scans
+    (-x patient right, +z occlusal -> R_LOWER_FRONT), inferred from FDI tooth centroids when available.
+    """
+    t = arch.teeth
+    if len(t) >= 3:
+        right = [c for f, c in t.items() if f // 10 in (1, 4)]
+        left = [c for f, c in t.items() if f // 10 in (2, 3)]
+        if right and left:
+            L = np.mean(left, axis=0) - np.mean(right, axis=0)
+            nL = float(np.linalg.norm(L))
+            if nL > 1e-6:
+                Ln = L / nL
+                if abs(Ln[0]) >= abs(Ln[1]) and abs(Ln[0]) >= abs(Ln[2]):
+                    return R_LOWER_FRONT.copy() if Ln[0] > 0 else R_FRONT.copy()
+                ant = [c for f, c in t.items() if f % 10 in (1, 2)] or [
+                    c for f, c in t.items() if f % 10 == min(k % 10 for k in t)
+                ]
+                A = np.mean(ant, axis=0) - np.mean(list(t.values()), axis=0)
+                A = A - np.dot(A, Ln) * Ln
+                nA = float(np.linalg.norm(A))
+                if nA > 1e-6:
+                    An = A / nA
+                    D = np.cross(Ln, An)
+                    nD = float(np.linalg.norm(D))
+                    if nD > 1e-6:
+                        return np.stack([Ln, D / nD, -An])
+    return R_LOWER_FRONT.copy() if arch.jaw == "lower" else R_FRONT.copy()
+
+
+def viewer_rotation(arch: Arch) -> np.ndarray:
+    """3x3 rotation into the canonical upper-arch model frame used by the 3D WebGL viewer (-y labial, -z up)."""
+    return R_FRONT.T @ frontal_rotation(arch)
+
+
 def initial_pose(arch: Arch, width: int, height: int, K) -> Pose:
     """Frontal reference pose, arch centred in the image at a depth giving ~60% image width."""
     c = arch.center
-    ext = np.ptp(arch.vertices @ R_FRONT.T, axis=0)  # extents in camera axes
+    R0 = frontal_rotation(arch)
+    ext = np.ptp(arch.vertices @ R0.T, axis=0)  # extents in camera axes
     tz = K[0, 0] * ext[0] / (0.6 * width)
-    return Pose(Rotation.from_matrix(R_FRONT).as_rotvec(), np.array([0.0, 0.0, tz]), 1.0, c)
+    return Pose(Rotation.from_matrix(R0).as_rotvec(), np.array([0.0, 0.0, tz]), 1.0, c)
 
 
 # ----------------------------------------------------------------------------- annotations

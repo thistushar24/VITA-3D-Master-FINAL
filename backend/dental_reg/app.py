@@ -27,7 +27,10 @@ from .core import InputError, Pose, RegConfig
 ROOT = Path(__file__).resolve().parents[2]
 ON_VERCEL = bool(os.environ.get("VERCEL"))  # deployment filesystem is read-only except /tmp, which is per-instance and not durable
 STORAGE = Path(os.environ.get("DENTAL_STORAGE", "/tmp/dental-storage" if ON_VERCEL else ROOT / "backend" / "storage"))
-MODEL_ROOTS = [Path(p) for p in os.environ.get("DENTAL_MODEL_ROOTS", str(ROOT / "data" / "samples")).split(os.pathsep)]
+DEFAULT_MODEL_ROOTS = os.pathsep.join(
+    str(p) for p in [ROOT / "processed_part1_upper", ROOT / "processed_part1_lower", ROOT / "data" / "samples"] if p.is_dir()
+)
+MODEL_ROOTS = [Path(p) for p in os.environ.get("DENTAL_MODEL_ROOTS", DEFAULT_MODEL_ROOTS).split(os.pathsep) if p]
 LIB_DIR = lambda: Path(os.environ.get("DENTAL_LIBRARY_DIR", ROOT / "data" / "demo_library"))
 MAX_IMAGE_BYTES = int(float(os.environ.get("DENTAL_MAX_IMAGE_MB", 4 if ON_VERCEL else 20)) * 2**20)  # Vercel caps request bodies at 4.5 MB
 MAX_MESH_BYTES = int(os.environ.get("DENTAL_MAX_MESH_MB", 100)) * 2**20
@@ -36,7 +39,12 @@ SCHEMA_VERSION = "dental-alignment/1"
 
 app = FastAPI(title="Dental 2D-3D registration", version="0.1")
 # CORS: explicit origins via DENTAL_CORS (comma list); optional DENTAL_CORS_REGEX for e.g. Vercel preview URLs. No credentials.
-app.add_middleware(CORSMiddleware, allow_origins=["*"],
+_cors_env = os.environ.get("DENTAL_CORS")
+_cors_origins = [o.strip() for o in _cors_env.split(",") if o.strip()] if _cors_env is not None else [
+    "http://localhost:5173", "http://localhost:5174", "http://localhost:3000",
+    "http://127.0.0.1:5173", "http://127.0.0.1:5174", "http://127.0.0.1:3000"
+]
+app.add_middleware(CORSMiddleware, allow_origins=_cors_origins,
                    allow_origin_regex=r"https://.*\.vercel\.app", allow_methods=["*"], allow_headers=["*"])
 
 REGS: dict[str, dict] = {}
@@ -79,16 +87,63 @@ async def _read_limited(f: UploadFile, limit: int) -> bytes:
 
 
 # ----------------------------------------------------------------------------- models
+def _scan_case_root(root: Path, forced_jaw: str | None = None) -> list[dict]:
+    out = []
+    if not root.is_dir():
+        return out
+    for d in sorted(p for p in root.iterdir() if p.is_dir()):
+        objs = list(d.glob("tooth_*.obj"))
+        if not objs:
+            continue
+        jaw = forced_jaw or ("upper" if any(d.glob("tooth_1*.obj")) or any(d.glob("tooth_2*.obj")) else "lower")
+        meta_file = d / "metadata.json"
+        meta = {}
+        if meta_file.is_file():
+            try:
+                meta = json.loads(meta_file.read_text())
+            except Exception:
+                pass
+        tooth_ids = sorted([
+            int(o.stem.split("_")[1]) for o in objs
+            if "_" in o.stem and o.stem.split("_")[1].isdigit()
+        ])
+        out.append({
+            "id": f"case:{d.parent.name}/{d.name}",
+            "name": d.name,
+            "jaw": jaw,
+            "dataset": d.parent.name,
+            "format": "obj (per-tooth, FDI-labelled)",
+            "teeth": len(objs),
+            "tooth_ids": tooth_ids,
+            "patient_id": meta.get("patient_id", d.name),
+            "vertex_count": meta.get("vertex_count"),
+            "triangle_count": meta.get("triangle_count"),
+        })
+    return out
+
+
 def list_models() -> list[dict]:
     out = []
     for root in MODEL_ROOTS:
-        if not root.is_dir():
-            continue
-        for d in sorted(p for p in root.iterdir() if p.is_dir()):
-            if any(d.glob("tooth_*.obj")):
-                jaw = "upper" if any(d.glob("tooth_1*.obj")) or any(d.glob("tooth_2*.obj")) else "lower"
-                out.append({"id": f"case:{d.parent.name}/{d.name}", "name": d.name, "jaw": jaw,
-                            "format": "obj (per-tooth, FDI-labelled)", "teeth": len(list(d.glob("tooth_*.obj")))})
+        out.extend(_scan_case_root(root))
+    try:
+        for ent in library.load_catalogue(LIB_DIR()):
+            out.append({
+                "id": f"lib:{ent['id']}",
+                "name": ent["id"],
+                "jaw": ent.get("jaw", "upper"),
+                "dataset": "demo_library",
+                "format": "npz (reference arch)",
+                "teeth": ent.get("tooth_count", len(ent.get("teeth", []))),
+                "tooth_ids": ent.get("teeth", []),
+                "patient_id": ent.get("id"),
+                "vertex_count": ent.get("features", {}).get("n_vertices"),
+                "triangle_count": ent.get("features", {}).get("n_faces"),
+                "classification": ent.get("classification"),
+                "features": ent.get("features", {}),
+            })
+    except Exception:
+        pass
     for d in sorted(STORAGE.glob("model_*")):
         f = next((p for p in d.iterdir() if p.suffix.lower() in core.MESH_EXTS), None)
         if f:
@@ -97,14 +152,92 @@ def list_models() -> list[dict]:
     return out
 
 
-@lru_cache(maxsize=8)
+def real_cases_catalogue(jaw: str = "upper") -> list[dict]:
+    """Catalogue containing ONLY real scanned dental cases (from processed_part1_upper / processed_part1_lower).
+    Excludes samples/demo models (e.g. proc_upper_01) and synthetic reference library models.
+    """
+    out = []
+    target_jaw = jaw.lower()
+    target_datasets = (
+        ("processed_part1_upper",) if target_jaw == "upper"
+        else ("processed_part1_lower",) if target_jaw == "lower"
+        else ("processed_part1_upper", "processed_part1_lower")
+    )
+    scanned = []
+    seen_roots = set()
+    for root in MODEL_ROOTS:
+        if root.name in target_datasets and root.resolve() not in seen_roots:
+            seen_roots.add(root.resolve())
+            scanned.extend(_scan_case_root(root))
+    for m in scanned:
+        if target_jaw and m.get("jaw") != target_jaw:
+            continue
+        t_ids = set(m.get("tooth_ids", []))
+        if m.get("jaw") == "upper":
+            is_complete = {11, 21, 13, 23}.issubset(t_ids)
+        else:
+            is_complete = {31, 41, 33, 43}.issubset(t_ids)
+        out.append({
+            "id": m["id"],
+            "name": m["name"],
+            "jaw": m.get("jaw", target_jaw),
+            "dataset": m.get("dataset"),
+            "classification": "complete_arch" if is_complete else "partial_arch",
+            "teeth": m.get("tooth_ids", []),
+            "tooth_count": m.get("teeth", len(m.get("tooth_ids", []))),
+            "patient_id": m.get("patient_id", m["name"]),
+            "vertex_count": m.get("vertex_count"),
+            "triangle_count": m.get("triangle_count"),
+        })
+    return out
+
+
+def _resolve_case_dir(dataset: str, case_id: str) -> Path | None:
+    for root in MODEL_ROOTS:
+        if root.name == dataset:
+            d = (root / case_id).resolve()
+            if d.is_dir() and root.resolve() in d.parents:
+                return d
+        d = (root.parent / dataset / case_id).resolve()
+        if d.is_dir() and root.parent.resolve() in d.parents:
+            return d
+    return None
+
+
+def _cache_dir() -> Path:
+    d = STORAGE / "cache"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+@lru_cache(maxsize=512)
 def _arch(model_id: str) -> core.Arch:
     kind, _, ref = model_id.partition(":")
     if kind == "case":
-        for root in MODEL_ROOTS:
-            d = (root.parent / ref).resolve()
-            if d.is_dir() and root.resolve() in d.parents:  # no path traversal out of the model root
-                return core.load_arch_dir(d)
+        parts = ref.split("/")
+        d = _resolve_case_dir(parts[0], parts[1]) if len(parts) == 2 else None
+        if not d:
+            for root in MODEL_ROOTS:
+                cand = (root.parent / ref).resolve()
+                if cand.is_dir() and root.resolve() in (cand, *cand.parents):
+                    d = cand
+                    break
+        if d:
+            cache_file = _cache_dir() / f"{d.parent.name}_{d.name}.npz"
+            if cache_file.is_file():
+                try:
+                    return library.load_arch_npz(cache_file)
+                except Exception:
+                    pass
+            arch = core.load_arch_dir(d)
+            try:
+                library.save_arch_npz(arch, cache_file, centroids=arch.teeth)
+            except Exception:
+                pass
+            return arch
         raise KeyError(model_id)
     if kind == "lib":
         ent = next((e for e in library.load_catalogue(LIB_DIR()) if e["id"] == ref), None)  # id must be in catalogue
@@ -117,6 +250,30 @@ def _arch(model_id: str) -> core.Arch:
         if f:
             return core.load_arch_file(f)
     raise KeyError(model_id)
+
+
+@lru_cache(maxsize=512)
+def _arch_for_match(model_id: str) -> core.Arch:
+    """Fast decimated arch loader (<= 5k faces, original tooth centroids preserved) for model ranking."""
+    kind, _, ref = model_id.partition(":")
+    if kind == "case":
+        parts = ref.split("/")
+        if len(parts) == 2:
+            fast_file = _cache_dir() / f"fast5k_{parts[0]}_{parts[1]}.npz"
+            if fast_file.is_file():
+                try:
+                    return library.load_arch_npz(fast_file)
+                except Exception:
+                    pass
+            full = _arch(model_id)
+            small = core.decimate(full, 5000)
+            small.teeth = full.teeth
+            try:
+                library.save_arch_npz(small, fast_file, centroids=full.teeth)
+            except Exception:
+                pass
+            return small
+    return _arch(model_id)
 
 
 @app.get("/api/health")
@@ -146,16 +303,97 @@ async def upload_model(file: UploadFile = File(...)):
     return {"ok": True, "id": f"upload:{i}"}
 
 
+@app.get("/api/models/case/{dataset}/{case_id}/metadata")
+def case_metadata(dataset: str, case_id: str):
+    """Return real case metadata.json"""
+    d = _resolve_case_dir(dataset, case_id)
+    if d:
+        meta_path = d / "metadata.json"
+        if meta_path.is_file():
+            return {"ok": True, "metadata": json.loads(meta_path.read_text())}
+    raise KeyError(f"{dataset}/{case_id}")
+
+
+@app.get("/api/models/case/{dataset}/{case_id}/teeth")
+def case_teeth_list(dataset: str, case_id: str):
+    """List available individual tooth OBJ files and statistics for this case."""
+    d = _resolve_case_dir(dataset, case_id)
+    if d:
+        objs = sorted(d.glob("tooth_*.obj"))
+        meta = {}
+        if (d / "metadata.json").is_file():
+            try:
+                meta = json.loads((d / "metadata.json").read_text()).get("teeth", {})
+            except Exception:
+                pass
+        teeth = []
+        for o in objs:
+            fdi_str = o.stem.replace("tooth_", "")
+            if fdi_str.isdigit():
+                fdi = int(fdi_str)
+                tm = meta.get(fdi_str, {})
+                teeth.append({
+                    "fdi": fdi,
+                    "file": o.name,
+                    "bytes": o.stat().st_size,
+                    "vertex_count": tm.get("vertex_count"),
+                    "triangle_count": tm.get("triangle_count"),
+                })
+        return {"ok": True, "case_id": case_id, "dataset": dataset, "teeth": sorted(teeth, key=lambda x: x["fdi"])}
+    raise KeyError(f"{dataset}/{case_id}")
+
+
+@app.get("/api/models/case/{dataset}/{case_id}/tooth/{fdi}/mesh")
+def case_tooth_mesh(dataset: str, case_id: str, fdi: int):
+    """Return isolated single tooth 3D mesh geometry in its original coordinates."""
+    d = _resolve_case_dir(dataset, case_id)
+    if d:
+        p = d / f"tooth_{fdi}.obj"
+        if not p.is_file():
+            raise KeyError(f"tooth_{fdi}.obj")
+        mesh = core.load_mesh(p)
+        return {
+            "ok": True,
+            "fdi": fdi,
+            "case_id": case_id,
+            "jaw": "upper" if fdi < 30 else "lower",
+            "units": "mm",
+            "name": f"{case_id}_tooth_{fdi}",
+            "center": mesh.vertices.mean(0).tolist(),
+            "vertices": np.round(mesh.vertices, 3).ravel().tolist(),
+            "faces": mesh.faces.ravel().tolist(),
+            "face_tooth": [fdi] * len(mesh.faces),
+            "teeth": {str(fdi): mesh.vertices.mean(0).tolist()},
+            "tooth_editing": True,
+        }
+    raise KeyError(f"{dataset}/{case_id}/tooth_{fdi}")
+
+
+@app.get("/api/models/case/{dataset}/{case_id}/tooth/{fdi}/obj")
+def case_tooth_obj_file(dataset: str, case_id: str, fdi: int):
+    """Download the actual individual tooth OBJ file."""
+    d = _resolve_case_dir(dataset, case_id)
+    if d:
+        p = d / f"tooth_{fdi}.obj"
+        if p.is_file():
+            return FileResponse(p, filename=f"{case_id}_tooth_{fdi}.obj")
+    raise KeyError(f"{dataset}/{case_id}/tooth_{fdi}")
+
+
 @app.get("/api/models/{kind}/{ref:path}/mesh")
-def model_mesh(kind: str, ref: str, target_faces: int = 12000):
-    """Decimated mesh for display. Vertices are in original model coordinates (mm)."""
-    a = core.decimate(_arch(f"{kind}:{ref}"), max(500, min(target_faces, 200000)))
+def model_mesh(kind: str, ref: str, target_faces: int = 40000):
+    """Clean manifold mesh for display. Vertices are in original model coordinates (mm)."""
+    arch = _arch(f"{kind}:{ref}")
+    a = core.decimate(arch, max(500, min(target_faces, 200000))) if target_faces and target_faces < len(arch.faces) else arch
     return {"ok": True, "units": "mm", "jaw": a.jaw, "name": a.name, "center": a.center.tolist(),
+            "viewer_R": core.viewer_rotation(a).tolist(),
+            "front_R": core.frontal_rotation(a).tolist(),
             "vertices": np.round(a.vertices, 3).ravel().tolist(), "faces": a.faces.ravel().tolist(),
             "face_tooth": a.face_tooth.tolist(),
             "teeth": {str(k): v.tolist() for k, v in a.teeth.items()},
             "tooth_editing": a.has_teeth,
             "tooth_editing_note": None if a.has_teeth else "Single mesh: individual teeth are not separable, tooth editing disabled."}
+
 
 
 @app.get("/api/samples/{name}")
@@ -393,14 +631,20 @@ def load_alignment(body: dict):
 app.include_router(v1mod.make_router(
     images=IMAGES, storage=lambda: STORAGE, lib_dir=LIB_DIR,
     create_reg=lambda body: create_registration(body), auto_align=lambda i, body: auto_align(i, body),
-    set_transform=lambda i, body: set_transform(i, body), get_reg=lambda i: get_registration(i)))
+    set_transform=lambda i, body: set_transform(i, body), get_reg=lambda i: get_registration(i),
+    load_arch=lambda mid: _arch(mid),
+    load_match_arch=lambda mid: _arch_for_match(mid),
+    get_cases=real_cases_catalogue))
 
 app.include_router(stateless_mod.make_router(
-    load_arch=lambda mid: _arch(mid), lib_dir=LIB_DIR, read_limited=_read_limited, max_image_bytes=MAX_IMAGE_BYTES))
+    load_arch=lambda mid: _arch(mid), load_match_arch=lambda mid: _arch_for_match(mid),
+    lib_dir=LIB_DIR, read_limited=_read_limited, max_image_bytes=MAX_IMAGE_BYTES,
+    get_cases=real_cases_catalogue))
 
-# Single-service deployment: serve the built v1 demo UI when present (see render.yaml). API routes win over static.
+# Single-service deployment: serve the built frontend UI when present. API routes win over static.
 # Otherwise (API-only deployment, e.g. a separate Vercel project) GET / returns a small service description.
-_DIST = Path(os.environ.get("DENTAL_UI_DIR", ROOT / "versions" / "v1" / "dist"))
+_DEFAULT_UI = (ROOT / "frontend" / "dist") if (ROOT / "frontend" / "dist").is_dir() else (ROOT / "versions" / "v1" / "dist")
+_DIST = Path(os.environ.get("DENTAL_UI_DIR", _DEFAULT_UI))
 if _DIST.is_dir():
     from fastapi.staticfiles import StaticFiles
     app.mount("/", StaticFiles(directory=_DIST, html=True), name="v1-ui")

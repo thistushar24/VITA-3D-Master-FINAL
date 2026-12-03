@@ -12,7 +12,38 @@ import numpy as np
 from .core import InputError
 
 UPPER_FRACTION = 0.75  # heuristic: upper arch = top 75% of the tooth-region height (lower incisors overlap the rest)
+LOWER_FRACTION = 0.45  # fallback: lower arch = bottom 45% when no clear inter-arch gap is found
 CANINE_FRAC = 0.33  # canine offset / mask width, from the median canine-distance/arch-width = 0.665 of 36 real arches
+LOWER_CANINE_FRAC = 0.24  # median lower canine-distance/arch-width = 0.445 across 25 real lower arches
+
+
+def _split_lower_mask(m: np.ndarray, top: float, bot: float) -> tuple[np.ndarray, str]:
+    """Extract lower-arch mask from combined tooth mask using an inter-arch horizontal gap or bottom-band heuristic."""
+    height = bot - top
+    y_lo = int(top + 0.35 * height)
+    y_hi = int(top + 0.80 * height)
+    split_y = int(top + (1.0 - LOWER_FRACTION) * height)
+    method = f"bottom {int(LOWER_FRACTION * 100)}% heuristic split"
+    if y_hi > y_lo + 6:
+        row_counts = (m > 0).sum(axis=1).astype(float)
+        kernel = np.ones(5) / 5.0
+        smooth = np.convolve(row_counts, kernel, mode="same")
+        band = smooth[y_lo:y_hi]
+        peak_up = float(smooth[int(top):y_lo].max()) if y_lo > int(top) else float(smooth.max())
+        peak_dn = float(smooth[y_hi:int(bot) + 1].max()) if int(bot) >= y_hi else float(smooth.max())
+        min_idx = int(np.argmin(band))
+        valley = float(band[min_idx])
+        if peak_up > 0 and peak_dn > 0 and valley < 0.55 * min(peak_up, peak_dn):
+            split_y = y_lo + min_idx
+            method = "inter-arch occlusal gap split"
+    lower = m.copy()
+    lower[:split_y] = 0
+    if (lower > 0).sum() < 50:
+        lower = m.copy()
+        lower[: int((top + bot) / 2)] = 0
+        if (lower > 0).sum() < 50:
+            lower = m.copy()
+    return lower, method
 
 
 def segment_teeth(img: np.ndarray) -> dict:
@@ -31,13 +62,13 @@ def segment_teeth(img: np.ndarray) -> dict:
     i = max(cand)[1]
     x, y, bw, bh = st[i, :4]
     cx, cy = x + bw / 2, y + bh / 2
-    # neighbouring bright components in the same band belong to the same arch (incisors may not touch each other)
-    near = [j for j in range(1, n) if st[j, 4] > 0.0005 * w * h and abs(cen[j][1] - cy) < 0.7 * bh and abs(cen[j][0] - cx) < 3.5 * bw]
+    # neighbouring bright components in the upper/lower tooth band belong to the visible arches
+    near = [j for j in range(1, n) if st[j, 4] > 0.0005 * w * h and abs(cen[j][1] - cy) < 1.3 * bh and abs(cen[j][0] - cx) < 3.5 * bw]
     ux0, uy0 = min(st[j, 0] for j in near), min(st[j, 1] for j in near)
     ux1, uy1 = max(st[j, 0] + st[j, 2] for j in near), max(st[j, 1] + st[j, 3] for j in near)
     uw = ux1 - ux0
     x0, x1 = int(max(0, ux0 - 0.9 * uw)), int(min(w, ux1 + 0.9 * uw))
-    y0, y1 = int(max(0, cy - 0.9 * bh)), int(min(h, cy + 0.8 * bh))
+    y0, y1 = int(max(0, min(uy0, cy - 0.9 * bh))), int(min(h, max(uy1 + 0.35 * bh, cy + 1.4 * bh)))
     seed_ids = near
     gm = np.full((h, w), cv2.GC_BGD, np.uint8)
     win = np.zeros((h, w), bool)
@@ -58,25 +89,29 @@ def segment_teeth(img: np.ndarray) -> dict:
     cut = int(top + UPPER_FRACTION * (bot - top))
     upper = m.copy()
     upper[cut:] = 0
-    canines, method = estimate_canines(upper)
-    return {"mask_all": m, "mask_upper": upper, "midline_x": float((canines[0][0] + canines[1][0]) / 2), "canines": canines,
+    lower, lower_split_method = _split_lower_mask(m, top, bot)
+    canines, method = estimate_canines(upper, canine_frac=CANINE_FRAC)
+    canines_lower, method_lower = estimate_canines(lower, canine_frac=LOWER_CANINE_FRAC)
+    return {"mask_all": m, "mask_upper": upper, "mask_lower": lower,
+            "midline_x": float((canines[0][0] + canines[1][0]) / 2),
+            "canines": canines, "canines_lower": canines_lower,
             "seed_bbox": [int(x), int(y), int(bw), int(bh)], "canine_method": method,
             "notes": ["Tooth region found by colour + GrabCut around the central incisors (heuristic).",
-                      f"Upper arch = top {int(UPPER_FRACTION * 100)}% of the region (heuristic split from lower teeth).",
-                      f"Canine points are ESTIMATED ({method}); drag them onto the real canines."],
+                      f"Upper arch = top {int(UPPER_FRACTION * 100)}% of the region; lower arch via {lower_split_method}.",
+                      f"Upper (13, 23) & lower (43, 33) canine points are ESTIMATED; drag them onto the real canines."],
             "confidence": "preliminary"}
 
 
-def estimate_canines(upper: np.ndarray):
-    """Canine reference points (image-left = patient's right = FDI 13, then FDI 23) from the upper-arch mask.
+def estimate_canines(upper: np.ndarray, canine_frac: float = CANINE_FRAC):
+    """Canine reference points (image-left = patient's right = FDI 13/43, then FDI 23/33) from an arch mask.
 
-    Midline = mask bbox centre (symmetry assumption), offset = CANINE_FRAC x mask width, height = middle of the mask
+    Midline = mask bbox centre (symmetry assumption), offset = canine_frac x mask width, height = middle of the mask
     column at that x. (Using the central-incisor seed for the midline measured worse, see bench_canines.py.)
     """
     ys, xs = np.nonzero(upper)
     x0, x1 = xs.min(), xs.max()
-    mid, off = (x0 + x1) / 2.0, CANINE_FRAC * float(x1 - x0 + 1)
-    method = "symmetric about the mask centre, offset = 0.33 x mask width"
+    mid, off = (x0 + x1) / 2.0, canine_frac * float(x1 - x0 + 1)
+    method = f"symmetric about the mask centre, offset = {canine_frac:.2f} x mask width"
     pts = []
     for x in (mid - off, mid + off):
         x = float(np.clip(x, x0, x1))
